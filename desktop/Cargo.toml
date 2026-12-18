@@ -1,0 +1,26 @@
+# 纯 Rust 桌面客户端工作区（基于 Iced wgpu + 平台原生硬解）。
+# 与根目录的服务端工作区保持独立，避免 Docker 构建中转服务器时引入桌面/GUI 依赖；
+# 迁移过渡期与 client/ (Tauri) 并行共存，验收完成后再下线旧客户端。
+[workspace]
+resolver = "3"
+members = [
+    "airhand-host",
+    "airhand-controller",
+    "airhand-gui",
+]
+
+[workspace.package]
+version = "0.5.1"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# 开发模式下也优化编解码相关依赖，否则软件编码会很慢
+[profile.dev.package."*"]
+opt-level = 3

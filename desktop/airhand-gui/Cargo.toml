@@ -1,0 +1,22 @@
+[package]
+name = "airhand-gui"
+description = "Airhand pure Rust cross-platform desktop client (Iced 0.14 + wgpu NV12 shader prototype)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+airhand-controller = { path = "../airhand-controller" }
+airhand-host = { path = "../airhand-host" }
+alacritty_terminal = { version = "0.26", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+iced = { version = "0.14", features = ["wgpu", "tokio", "canvas", "svg", "advanced"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
