@@ -127,6 +127,20 @@ pub fn floating_pill(dark: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// 鼠标穿透性能统计 HUD 卡片（低遮挡半透明暗底，高对比等宽感文字）
+pub fn stats_hud() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba8(6, 13, 26, 0.72))),
+        text_color: Some(Color::from_rgb8(226, 232, 240)),
+        border: Border {
+            color: Color::from_rgba8(56, 189, 248, 0.28),
+            width: 1.0,
+            radius: Radius::from(10.0),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn modal_backdrop() -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.58))),

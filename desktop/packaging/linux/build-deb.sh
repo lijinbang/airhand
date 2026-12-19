@@ -58,7 +58,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: Airhand Maintainers
-Depends: libc6, libpipewire-0.3-0, libgstreamer1.0-0, gstreamer1.0-plugins-base, libasound2, libpulse0, libxkbcommon0, libwayland-client0, libdbus-1-3
+Depends: libc6, libpipewire-0.3-0t64 | libpipewire-0.3-0, libgstreamer1.0-0, gstreamer1.0-plugins-base, libasound2t64 | libasound2, libpulse0, libxkbcommon0, libwayland-client0, libdbus-1-3
 Description: Airhand native Rust remote desktop client
  Pure Rust (Iced wgpu) cross-platform remote desktop controller and host
  without WebView/WebKitGTK dependencies.

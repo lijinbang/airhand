@@ -13,6 +13,12 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 Copy-Item -Path $BinaryPath -Destination (Join-Path $stage "airhand.exe") -Force
+foreach ($script in @("install-airhand.ps1", "uninstall-airhand.ps1", "Install-Airhand.cmd")) {
+    $src = Join-Path $PSScriptRoot $script
+    if (Test-Path $src) {
+        Copy-Item -Path $src -Destination (Join-Path $stage $script) -Force
+    }
+}
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 $vddDir = Join-Path $repoRoot "client\src-tauri\windows\vdd"

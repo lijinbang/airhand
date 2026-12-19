@@ -26,7 +26,7 @@ pub(crate) fn current() -> PrivacySettings {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Change {
+pub enum Change {
     Policy(PrivacyPolicy),
     #[cfg(windows)]
     Saver(bool),

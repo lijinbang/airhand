@@ -31,7 +31,7 @@ pub struct TraySummary {
 impl TraySummary {
     pub fn from_status(status: &AppStatus) -> Self {
         let code_line = match status.host.code {
-            Some(c) => format!("Host Code: {:03} {:03} {:03}", c / 1_000_000, (c / 1_000) % 1_000, c % 1_000),
+            Some(c) => format!("Host Code: {:03} {:03}", c / 1_000, c % 1_000),
             None => format!("Host: {:?}", status.host.server),
         };
         let pairing_line = match &status.host.pairing {
@@ -471,13 +471,13 @@ mod tests {
     #[test]
     fn tray_summary_formats_host_code_and_pairing() {
         let mut status = AppStatus::default();
-        status.host.code = Some(123_456_789);
+        status.host.code = Some(147_662);
         status.host.pairing = Some("654321".into());
         status.host.lock_on_end = Some(true);
         status.host.remote_terminal = Some(false);
 
         let summary = TraySummary::from_status(&status);
-        assert_eq!(summary.code_line, "Host Code: 123 456 789");
+        assert_eq!(summary.code_line, "Host Code: 147 662");
         assert_eq!(summary.pairing_line, "Pairing: 654321");
         assert_eq!(summary.controllers_line, "Controllers: none");
         assert!(!summary.has_controllers);

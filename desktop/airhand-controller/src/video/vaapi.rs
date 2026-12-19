@@ -214,8 +214,13 @@ impl VideoDecoder for VaapiDecoder {
 
             let w = vframe.width();
             let h = vframe.height();
-            let y_stride = vframe.plane_stride()[0].unsigned_abs();
-            let uv_stride = vframe.plane_stride()[1].unsigned_abs();
+            let y_stride_raw = vframe.plane_stride()[0];
+            let uv_stride_raw = vframe.plane_stride()[1];
+            if y_stride_raw <= 0 || uv_stride_raw <= 0 {
+                continue;
+            }
+            let y_stride = y_stride_raw as usize;
+            let uv_stride = uv_stride_raw as usize;
             let y_src = vframe
                 .plane_data(0)
                 .map_err(|e| DecodeError::Internal(format!("plane 0: {e}")))?;
@@ -223,26 +228,38 @@ impl VideoDecoder for VaapiDecoder {
                 .plane_data(1)
                 .map_err(|e| DecodeError::Internal(format!("plane 1: {e}")))?;
 
-            let mut y_plane = vec![0u8; (w * h) as usize];
-            for row in 0..h as usize {
-                let s = row * y_stride as usize;
-                let d = row * w as usize;
-                y_plane[d..d + w as usize].copy_from_slice(&y_src[s..s + w as usize]);
-            }
-
+            let w_us = w as usize;
+            let h_us = h as usize;
             let uv_h = h.div_ceil(2) as usize;
             let uv_w_bytes = w.div_ceil(2) as usize * 2;
+            if y_stride < w_us
+                || uv_stride < uv_w_bytes
+                || y_src.len() < (h_us.saturating_sub(1)) * y_stride + w_us
+                || uv_src.len() < (uv_h.saturating_sub(1)) * uv_stride + uv_w_bytes
+            {
+                continue;
+            }
+
+            let mut y_plane = vec![0u8; w_us * h_us];
+            for row in 0..h_us {
+                let s = row * y_stride;
+                let d = row * w_us;
+                y_plane[d..d + w_us].copy_from_slice(&y_src[s..s + w_us]);
+            }
+
             let mut uv_plane = vec![0u8; uv_w_bytes * uv_h];
             for row in 0..uv_h {
-                let s = row * uv_stride as usize;
+                let s = row * uv_stride;
                 let d = row * uv_w_bytes;
                 uv_plane[d..d + uv_w_bytes].copy_from_slice(&uv_src[s..s + uv_w_bytes]);
             }
 
+            let frame_pts_us = buffer.pts().map(|t| t.useconds()).unwrap_or(pts_us);
+
             frames.push(DecodedFrame {
                 seq,
                 stream,
-                pts_us,
+                pts_us: frame_pts_us,
                 color_space: ColorSpace::Bt709Limited,
                 data: FrameData::Cpu(CpuPlanes {
                     format: PixelFormat::Nv12,

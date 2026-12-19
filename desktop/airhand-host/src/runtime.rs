@@ -195,6 +195,14 @@ impl HostRuntime {
     }
 }
 
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let Some(watcher) = self._watcher.take() {
+            watcher.abort();
+        }
+    }
+}
+
 fn spawn_watcher(
     mut rx: watch::Receiver<AppStatus>,
     sink: Arc<dyn HostEventSink>,

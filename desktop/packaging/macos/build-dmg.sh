@@ -36,6 +36,16 @@ cat > "$APP/Contents/Info.plist" << EOF
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Airhand asks System Events to restart or shut down this Mac when requested by a paired controller.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Airhand shares this Mac's screen and system audio with the connected controller during remote control.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Airhand routes the controller's voice into Airhand Microphone when microphone forwarding is on.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Airhand sends your voice to the remote computer when you turn on the microphone in a connection.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Airhand sends your camera to the remote computer only when you enable camera forwarding.</string>
 </dict>
 </plist>
 EOF

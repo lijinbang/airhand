@@ -75,7 +75,7 @@ pub fn kill_all() {
 
 /// 只在本机查看时按需读取。原始字节交给 xterm 解码，UTF-8 字符和转义序列可能跨块。
 #[derive(Serialize, Deserialize)]
-pub(crate) struct TerminalChunk {
+pub struct TerminalChunk {
     pub size: TermSize,
     pub offset: u64,
     pub data: String,

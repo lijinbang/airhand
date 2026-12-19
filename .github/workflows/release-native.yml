@@ -31,10 +31,14 @@ jobs:
       - name: Build airhand-gui (release)
         working-directory: desktop
         run: cargo build --release -p airhand-gui
-      - name: Package portable zip
+      - name: Package portable zip & NSIS setup.exe
         shell: pwsh
         run: |
           ./desktop/packaging/windows/package-portable.ps1 `
+            -Version "${{ inputs.version }}" `
+            -BinaryPath "desktop/target/release/airhand-gui.exe" `
+            -OutDir "dist"
+          ./desktop/packaging/windows/build-installer.ps1 `
             -Version "${{ inputs.version }}" `
             -BinaryPath "desktop/target/release/airhand-gui.exe" `
             -OutDir "dist"

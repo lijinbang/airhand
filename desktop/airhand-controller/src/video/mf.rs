@@ -65,8 +65,12 @@ fn unpack_u64(v: u64) -> (u32, u32) {
 pub struct MfDecoder {
     codec: VideoCodec,
     transform: IMFTransform,
+    /// 编码缓冲区对齐后的尺寸（用于计算 NV12 UV 平面起始行偏移）
     width: u32,
     height: u32,
+    /// 实际可视显示尺寸（来自 `MF_MT_MINIMUM_DISPLAY_APERTURE`，如 1920x1080）
+    display_width: u32,
+    display_height: u32,
     stride: u32,
     streaming: bool,
     is_hardware: bool,
@@ -92,6 +96,8 @@ impl MfDecoder {
             transform,
             width: 0,
             height: 0,
+            display_width: 0,
+            display_height: 0,
             stride: 0,
             streaming: false,
             is_hardware,
@@ -160,8 +166,28 @@ impl MfDecoder {
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .map(|s| (s as i32).unsigned_abs())
                 .unwrap_or(w);
+
+            // 读取真实可视区域（避免 1080p 被 16 字节对齐成 1088 导致底部绿条）
+            let mut disp_w = w;
+            let mut disp_h = h;
+            let mut blob = [0u8; std::mem::size_of::<MFVideoArea>()];
+            if out_type
+                .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, None)
+                .is_ok()
+            {
+                let area = std::ptr::read_unaligned(blob.as_ptr() as *const MFVideoArea);
+                let aw = area.Area.cx.max(0) as u32;
+                let ah = area.Area.cy.max(0) as u32;
+                if aw > 0 && ah > 0 && aw <= w && ah <= h {
+                    disp_w = aw;
+                    disp_h = ah;
+                }
+            }
+
             self.width = w;
             self.height = h;
+            self.display_width = disp_w;
+            self.display_height = disp_h;
             self.stride = stride.max(w);
         }
         Ok(())
@@ -204,7 +230,10 @@ impl MfDecoder {
             let sample = if mft_provides {
                 None
             } else {
-                let sample_size = info.cbSize.max(self.stride * self.height * 3 / 2).max(4096);
+                let sample_size = info
+                    .cbSize
+                    .max(self.stride * (self.height + self.height.div_ceil(2)))
+                    .max(4096);
                 let s = unsafe {
                     let s = MFCreateSample()
                         .map_err(|e| DecodeError::Internal(format!("MFCreateSample: {e}")))?;
@@ -273,28 +302,44 @@ impl MfDecoder {
     }
 
     fn extract_nv12(&self, sample: &IMFSample) -> Result<Option<CpuPlanes>, DecodeError> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        if w == 0 || h == 0 {
+        let aligned_h = self.height as usize;
+        let disp_w = self.display_width.min(self.width) as usize;
+        let disp_h = self.display_height.min(self.height) as usize;
+        if disp_w == 0 || disp_h == 0 || aligned_h == 0 {
             return Ok(None);
         }
-        let uv_h = h.div_ceil(2);
+        let disp_uv_h = disp_h.div_ceil(2);
+        let uv_w_bytes = disp_w.div_ceil(2) * 2;
         unsafe {
             let buf = sample
                 .ConvertToContiguousBuffer()
                 .map_err(|e| DecodeError::Internal(format!("ConvertToContiguousBuffer: {e}")))?;
 
-            // 优先使用 IMF2DBuffer 读取真实行步长（stride）
+            // 优先使用 IMF2DBuffer 读取真实正步长（仅当 pitch > 0 且长度足够时使用，避免自底向上越界）
             if let Ok(buf2d) = buf.cast::<IMF2DBuffer>() {
                 let mut ptr = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 if buf2d.Lock2D(&mut ptr, &mut pitch).is_ok() {
-                    let stride = pitch.unsigned_abs() as usize;
-                    let total_needed = stride * (h + uv_h);
-                    let src = std::slice::from_raw_parts(ptr, total_needed);
-                    let planes = copy_nv12_from_strided(src, w, h, stride);
+                    let result = if pitch > 0 && !ptr.is_null() {
+                        let stride = pitch as usize;
+                        let needed = stride * (aligned_h + disp_uv_h);
+                        let contig_ok = buf2d
+                            .GetContiguousLength()
+                            .map(|l| (l as usize) >= disp_w * (disp_h + disp_uv_h))
+                            .unwrap_or(true);
+                        if stride >= disp_w && stride >= uv_w_bytes && contig_ok {
+                            let src = std::slice::from_raw_parts(ptr, needed);
+                            Some(copy_nv12_from_strided(src, disp_w, disp_h, aligned_h, stride))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let _ = buf2d.Unlock2D();
-                    return Ok(Some(planes));
+                    if result.is_some() {
+                        return Ok(result);
+                    }
                 }
             }
 
@@ -305,12 +350,16 @@ impl MfDecoder {
                 .map_err(|e| DecodeError::Internal(format!("IMFMediaBuffer::Lock: {e}")))?;
             let len = cur_len as usize;
             let stride = self.stride.max(self.width) as usize;
-            let result = if len >= stride * (h + uv_h) {
+            let result = if !ptr.is_null()
+                && stride >= disp_w
+                && stride >= uv_w_bytes
+                && len >= stride * (aligned_h + disp_uv_h)
+            {
                 let src = std::slice::from_raw_parts(ptr, len);
-                Some(copy_nv12_from_strided(src, w, h, stride))
-            } else if len >= w * (h + uv_h) {
+                Some(copy_nv12_from_strided(src, disp_w, disp_h, aligned_h, stride))
+            } else if !ptr.is_null() && len >= disp_w * (disp_h + disp_uv_h) {
                 let src = std::slice::from_raw_parts(ptr, len);
-                Some(copy_nv12_from_strided(src, w, h, w))
+                Some(copy_nv12_from_strided(src, disp_w, disp_h, disp_h, disp_w))
             } else {
                 None
             };
@@ -320,7 +369,13 @@ impl MfDecoder {
     }
 }
 
-fn copy_nv12_from_strided(src: &[u8], w: usize, h: usize, stride: usize) -> CpuPlanes {
+fn copy_nv12_from_strided(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    aligned_h: usize,
+    stride: usize,
+) -> CpuPlanes {
     let uv_h = h.div_ceil(2);
     let uv_w_bytes = w.div_ceil(2) * 2;
     let mut y_plane = vec![0u8; w * h];
@@ -329,7 +384,7 @@ fn copy_nv12_from_strided(src: &[u8], w: usize, h: usize, stride: usize) -> CpuP
         let d = row * w;
         y_plane[d..d + w].copy_from_slice(&src[s..s + w]);
     }
-    let uv_base = stride * h;
+    let uv_base = stride * aligned_h;
     let mut uv_plane = vec![0u8; uv_w_bytes * uv_h];
     for row in 0..uv_h {
         let s = uv_base + row * stride;

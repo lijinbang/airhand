@@ -60,6 +60,8 @@ pub struct AnnotationOverlay<'a> {
     pub color_rgb: u32,
     pub width: u8,
     pub video_size: (u32, u32),
+    /// 仅在开启批注模式时捕获鼠标输入；关闭后仅负责只读绘制已有笔迹
+    pub interactive: bool,
 }
 
 impl<'a> canvas::Program<AnnotationMessage> for AnnotationOverlay<'a> {
@@ -72,6 +74,10 @@ impl<'a> canvas::Program<AnnotationMessage> for AnnotationOverlay<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<AnnotationMessage>> {
+        if !self.interactive {
+            state.active_points.clear();
+            return None;
+        }
         let iced::Event::Mouse(mouse_ev) = event else {
             return None;
         };

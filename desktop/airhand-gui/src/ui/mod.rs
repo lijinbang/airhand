@@ -24,6 +24,7 @@ pub struct ViewCtx<'a> {
     pub dark: bool,
     pub fullscreen: bool,
     pub toolbar_visible: bool,
+    pub show_stats_hud: bool,
     pub lang: Lang,
     pub app_theme: AppTheme,
     pub active_tab: PageTab,
@@ -34,6 +35,7 @@ pub struct ViewCtx<'a> {
     pub server_edit: &'a str,
     pub server_fp_edit: &'a str,
     pub server_save_msg: Option<&'a str>,
+    pub server_save_is_err: bool,
     pub code_input: &'a str,
     pub pairing_input: &'a str,
     pub audio_enabled: bool,
@@ -43,7 +45,6 @@ pub struct ViewCtx<'a> {
     pub sessions: &'a [SessionTabState],
     pub devices: &'a [Device],
     pub copy_hint: Option<&'a str>,
-    pub modal: Option<&'a ActiveModal>,
     pub modal_pin_input: &'a str,
 }
 
@@ -172,8 +173,8 @@ pub fn home_view<'a>(ctx: &ViewCtx<'a>) -> Element<'a, Message> {
     };
 
     let code_display = match ctx.host_status.host.code {
-        Some(c) => format!("{:03} {:03} {:03}", c / 1_000_000, (c / 1_000) % 1_000, c % 1_000),
-        None => "--- --- ---".into(),
+        Some(c) => format!("{:03} {:03}", c / 1_000, c % 1_000),
+        None => "--- ---".into(),
     };
     let pairing_display = ctx
         .host_status
@@ -266,7 +267,7 @@ pub fn home_view<'a>(ctx: &ViewCtx<'a>) -> Element<'a, Message> {
             .color(p.text_muted),
         space().height(6),
         text_input(
-            ctx.t("输入对方 6~9 位控制码", "Enter remote control code"),
+            ctx.t("输入对方 6 位控制码", "Enter 6-digit remote control code"),
             ctx.code_input,
         )
         .padding(11)
@@ -499,6 +500,12 @@ pub fn session_view<'a>(
             .color(p.text_muted),
         )
         .push(
+            button(text(ctx.t("统计", "HUD")).size(11))
+                .padding([4, 8])
+                .style(style::ghost_button(ctx.dark, ctx.show_stats_hud))
+                .on_press(Message::ToggleStatsHud),
+        )
+        .push(
             button(if ctx.fullscreen {
                 icons::shrink(14.0, p.text_primary)
             } else {
@@ -525,12 +532,19 @@ pub fn session_view<'a>(
             );
     }
 
-    pill_row = pill_row.push(
-        button(text(ctx.t("断开", "End")).size(11))
-            .padding([4, 10])
-            .style(style::danger_button(ctx.dark))
-            .on_press(Message::DisconnectSession(sess.sid)),
-    );
+    pill_row = pill_row
+        .push(
+            button(text(ctx.t("收起", "Hide")).size(11))
+                .padding([4, 8])
+                .style(style::ghost_button(ctx.dark, false))
+                .on_press(Message::ToggleToolbar),
+        )
+        .push(
+            button(text(ctx.t("断开", "End")).size(11))
+                .padding([4, 10])
+                .style(style::danger_button(ctx.dark))
+                .on_press(Message::DisconnectSession(sess.sid)),
+        );
 
     let floating_bar: Element<'a, Message> = if ctx.toolbar_visible {
         container(
@@ -555,10 +569,110 @@ pub fn session_view<'a>(
         .into()
     };
 
-    stack![video_surface, floating_bar]
+    let video_with_placeholder: Element<'a, Message> = if sess.resolution == (0, 0) {
+        let wait_msg = if let Some(notice) = &sess.host_notice {
+            format!(
+                "{}\n{}",
+                ctx.t("等待对端画面…", "Waiting for remote video…"),
+                notice
+            )
+        } else {
+            ctx.t(
+                "已连接，正在等待对端首帧画面…（若对端处于锁屏或无活动桌面请先唤醒）",
+                "Connected, waiting for first video frame…",
+            )
+            .to_string()
+        };
+        let placeholder = container(
+            container(text(wait_msg).size(13).color(p.text_primary))
+                .padding([12, 20])
+                .style(style::stats_hud()),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
+        .center_x(Length::Fill)
+        .center_y(Length::Fill);
+
+        stack![video_surface, placeholder]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        video_surface
+    };
+
+    if ctx.show_stats_hud {
+        let rate_str = if sess.bitrate_kbps >= 1000.0 {
+            format!(
+                "{:.2} Mbps ({:.0} KB/s)",
+                sess.bitrate_kbps / 1000.0,
+                sess.bitrate_kbps / 8.0
+            )
+        } else {
+            format!(
+                "{:.0} kbps ({:.1} KB/s)",
+                sess.bitrate_kbps,
+                sess.bitrate_kbps / 8.0
+            )
+        };
+        let route_str = if sess.direct {
+            format!("P2P · {:.1} ms", sess.rtt_ms.unwrap_or(0.0))
+        } else {
+            format!("Relay · {:.0} ms", sess.rtt_ms.unwrap_or(0.0))
+        };
+
+        // 纯展示层（无交互控件，mouse_interaction 为 None），在 Stack 中 100% 鼠标穿透，绝不遮挡远程点击
+        let hud_card = container(
+            column![
+                text(format!("{}  {}", ctx.t("链路：", "Route:"), route_str))
+                    .size(11)
+                    .color(if sess.direct { p.success } else { p.accent_hover }),
+                text(format!("{}  {}", ctx.t("网速：", "Rate:"), rate_str))
+                    .size(11)
+                    .color(Color::from_rgb8(241, 245, 249)),
+                text(format!(
+                    "{}  {} ({})",
+                    ctx.t("编码：", "Codec:"),
+                    sess.codec_name,
+                    sess.decoder_name
+                ))
+                .size(11)
+                .color(Color::from_rgb8(203, 213, 225)),
+                text(format!(
+                    "{}  {}×{} @ {:.1} fps",
+                    ctx.t("画面：", "Video:"),
+                    sess.resolution.0,
+                    sess.resolution.1,
+                    sess.fps
+                ))
+                .size(11)
+                .color(Color::from_rgb8(203, 213, 225)),
+                text(format!("AVSync  {:+} ms", sess.avsync_ms))
+                    .size(11)
+                    .color(Color::from_rgb8(148, 163, 184)),
+            ]
+            .spacing(3),
+        )
+        .padding([8, 12])
+        .style(style::stats_hud());
+
+        let hud_layer = container(hud_card)
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::End);
+
+        stack![video_with_placeholder, hud_layer, floating_bar]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        stack![video_with_placeholder, floating_bar]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
 }
 
 /// 设置页：外观与语言、中转服务器与证书指纹热编辑、本机被控选项、版本与自更新。
@@ -655,7 +769,12 @@ pub fn settings_view<'a>(ctx: &ViewCtx<'a>) -> Element<'a, Message> {
     .spacing(10);
 
     if let Some(msg) = ctx.server_save_msg {
-        server_col = server_col.push(text(msg).size(12).color(p.success));
+        let color = if ctx.server_save_is_err {
+            p.danger
+        } else {
+            p.success
+        };
+        server_col = server_col.push(text(msg).size(12).color(color));
     }
 
     let server_card = container(server_col)

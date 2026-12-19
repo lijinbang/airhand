@@ -172,9 +172,8 @@ impl AudioPlayer {
         let n = self.decoder.push(header, payload, &mut self.scratch);
         if n > 0 {
             if let Some(prod) = self.producer.as_mut() {
-                // 若缓冲剩余空间不足，优先保留最新音频，避免播放延迟越积越大
                 if prod.vacant_len() < n {
-                    debug!("audio ring buffer full; dropping oldest overflow");
+                    debug!("audio ring buffer saturated; trimming input to available space");
                 }
                 let _ = prod.push_slice(&self.scratch);
             }
@@ -193,40 +192,70 @@ fn start_cpal_stream(
 
     let default_cfg = device.default_output_config()?;
     let channels = default_cfg.channels() as usize;
-    let config = cpal::StreamConfig {
+    let preferred_config = cpal::StreamConfig {
         channels: default_cfg.channels(),
         sample_rate: cpal::SampleRate(AUDIO_SAMPLE_RATE),
         buffer_size: cpal::BufferSize::Default,
     };
 
     let rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
-    let (prod, mut cons) = rb.split();
-
+    let (prod, cons) = rb.split();
     let err_fn = |err| warn!("cpal audio output error: {err}");
 
-    let stream = device
-        .build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                fill_output_f32(data, channels, &mut cons, muted.load(Ordering::Acquire));
-            },
-            err_fn,
-            None,
-        )
-        .or_else(|_| {
-            // 部分设备不支持 48kHz，回退到设备默认采样率
+    let cons_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(cons)));
+    let cons_for_48k = cons_cell.clone();
+    let muted_48k = muted.clone();
+
+    let stream = match device.build_output_stream(
+        &preferred_config,
+        move |data: &mut [f32], _| {
+            if let Ok(mut guard) = cons_for_48k.try_lock() {
+                if let Some(cons) = guard.as_mut() {
+                    fill_output_f32(
+                        data,
+                        channels,
+                        AUDIO_SAMPLE_RATE,
+                        cons,
+                        muted_48k.load(Ordering::Acquire),
+                    );
+                    return;
+                }
+            }
+            data.fill(0.0);
+        },
+        err_fn,
+        None,
+    ) {
+        Ok(s) => s,
+        Err(first_err) => {
+            // 部分设备不支持 48kHz，回退到设备默认采样率并实时线性重采样
             let fallback: cpal::StreamConfig = default_cfg.clone().into();
-            let rb2 = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
-            let (_, _) = rb2.split();
+            let fallback_rate = fallback.sample_rate.0.max(8000);
+            warn!(
+                rate = fallback_rate,
+                "48kHz audio output unavailable ({first_err}); falling back with resampling"
+            );
+            let mut cons = cons_cell
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("audio consumer already taken"))?;
             device.build_output_stream(
                 &fallback,
                 move |data: &mut [f32], _| {
-                    data.fill(0.0);
+                    fill_output_f32(
+                        data,
+                        channels,
+                        fallback_rate,
+                        &mut cons,
+                        muted.load(Ordering::Acquire),
+                    );
                 },
                 err_fn,
                 None,
-            )
-        })?;
+            )?
+        }
+    };
 
     stream.play()?;
     Ok((prod, stream))
@@ -235,42 +264,77 @@ fn start_cpal_stream(
 fn fill_output_f32(
     out: &mut [f32],
     device_channels: usize,
+    device_sample_rate: u32,
     cons: &mut HeapCons<f32>,
     muted: bool,
 ) {
+    let ch = device_channels.max(1);
+    let src_ch = AUDIO_CHANNELS as usize;
+
+    // 超过 120ms（6 帧）积压时主动丢弃最旧样本，避免播放延迟越积越大
+    let max_backlog = SAMPLES_PER_FRAME * 6;
+    let occupied = cons.occupied_len();
+    if occupied > max_backlog {
+        let drop_samples = ((occupied - SAMPLES_PER_FRAME * 2) / src_ch) * src_ch;
+        cons.skip(drop_samples);
+    }
+
     if muted {
-        // 静音时仍消耗缓冲，避免解除静音后播放积压的历史声音
-        let frames = out.len() / device_channels.max(1);
-        let skip = frames * AUDIO_CHANNELS as usize;
-        for _ in 0..skip {
-            if cons.try_pop().is_none() {
-                break;
-            }
-        }
+        let out_frames = out.len() / ch;
+        let src_frames = ((out_frames as u64 * AUDIO_SAMPLE_RATE as u64)
+            / device_sample_rate.max(1) as u64) as usize;
+        cons.skip(src_frames * src_ch);
         out.fill(0.0);
         return;
     }
 
-    if device_channels == AUDIO_CHANNELS as usize {
-        let read = cons.pop_slice(out);
-        if read < out.len() {
-            out[read..].fill(0.0);
+    if device_sample_rate == AUDIO_SAMPLE_RATE {
+        if ch == src_ch {
+            let read = cons.pop_slice(out);
+            if read < out.len() {
+                out[read..].fill(0.0);
+            }
+            return;
+        }
+        for frame in out.chunks_mut(ch) {
+            let l = cons.try_pop().unwrap_or(0.0);
+            let r = cons.try_pop().unwrap_or(0.0);
+            write_stereo_frame(frame, ch, l, r);
         }
         return;
     }
 
-    // 非双声道设备适配（单声道混音或多声道填前两声道）
-    for frame in out.chunks_mut(device_channels.max(1)) {
-        let l = cons.try_pop().unwrap_or(0.0);
-        let r = cons.try_pop().unwrap_or(0.0);
-        if device_channels == 1 {
-            frame[0] = (l + r) * 0.5;
-        } else {
-            frame[0] = l;
-            frame[1] = r;
-            for ch in &mut frame[2..] {
-                *ch = 0.0;
-            }
+    // 非 48kHz 设备：按采样率比例抽取/插值消费 48kHz 立体声输入
+    let step = AUDIO_SAMPLE_RATE as f64 / device_sample_rate.max(1) as f64;
+    let mut pos = 0.0f64;
+    let mut consumed = 0usize;
+    let mut cur = (
+        cons.try_pop().unwrap_or(0.0),
+        cons.try_pop().unwrap_or(0.0),
+    );
+    for frame in out.chunks_mut(ch) {
+        let target_idx = pos as usize;
+        while consumed < target_idx {
+            cur = (
+                cons.try_pop().unwrap_or(0.0),
+                cons.try_pop().unwrap_or(0.0),
+            );
+            consumed += 1;
+        }
+        write_stereo_frame(frame, ch, cur.0, cur.1);
+        pos += step;
+    }
+}
+
+#[inline]
+fn write_stereo_frame(frame: &mut [f32], device_channels: usize, l: f32, r: f32) {
+    if device_channels == 1 {
+        frame[0] = (l + r) * 0.5;
+    } else {
+        frame[0] = l;
+        frame[1] = r;
+        for ch in &mut frame[2..] {
+            *ch = 0.0;
         }
     }
 }

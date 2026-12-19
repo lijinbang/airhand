@@ -322,9 +322,13 @@ fn flush(device: Option<&KeyboardMouse>, batch: &mut Vec<INPUT>) {
         if let Some(device) = device {
             device.wait_idle(Duration::from_millis(20));
         }
-        crate::host::dpi_aware(|| unsafe {
-            SendInput(batch, std::mem::size_of::<INPUT>() as i32);
+        let sent = crate::host::dpi_aware(|| unsafe {
+            SendInput(batch, std::mem::size_of::<INPUT>() as i32)
         });
+        if sent == 0 {
+            let err = windows::core::Error::from_thread();
+            tracing::warn!(count = batch.len(), %err, "SendInput injected 0 events (UIPI or desktop mismatch)");
+        }
         batch.clear();
     }
 }

@@ -4,7 +4,9 @@
 //! * 在 WGSL 片元着色器中一次性完成 NV12→RGB、等比黑边裁剪与 Unsharp Mask 锐化；
 //! * 直接处理视频画布内的鼠标移动、点击与滚轮事件并换算为归一化坐标。
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use airhand_controller::input::{self, VideoFit};
 use airhand_controller::{ColorSpace, FrameData, FrameSlot, InputEvent, MouseButton};
@@ -40,6 +42,7 @@ pub struct RemoteVideoProgram {
     pub frame_slot: Arc<FrameSlot>,
     pub sharpen: f32,
     pub interactive: bool,
+    pub stream: u8,
 }
 
 impl RemoteVideoProgram {
@@ -48,12 +51,19 @@ impl RemoteVideoProgram {
             frame_slot,
             sharpen: 0.25,
             interactive: false,
+            stream: 0,
         }
     }
 }
 
+#[derive(Default)]
+pub struct VideoInputState {
+    last_move_at: Option<Instant>,
+    last_norm: Option<(f32, f32)>,
+}
+
 impl shader::Program<VideoInputMessage> for RemoteVideoProgram {
-    type State = ();
+    type State = VideoInputState;
     type Primitive = RemoteVideoPrimitive;
 
     fn draw(
@@ -70,7 +80,7 @@ impl shader::Program<VideoInputMessage> for RemoteVideoProgram {
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: &iced::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -93,18 +103,37 @@ impl shader::Program<VideoInputMessage> for RemoteVideoProgram {
             mouse::Event::CursorMoved { .. } => {
                 let pos = cursor.position_in(bounds)?;
                 let (nx, ny) = fit.to_normalized(pos.x, pos.y)?;
+                // 去重 + 轻量节流（~125Hz），避免高回报率鼠标刷爆 Iced 主循环
+                if let Some((lx, ly)) = state.last_norm {
+                    if (nx - lx).abs() < 1e-4 && (ny - ly).abs() < 1e-4 {
+                        return None;
+                    }
+                }
+                let now = Instant::now();
+                if let Some(prev) = state.last_move_at {
+                    if now.duration_since(prev).as_millis() < 8 {
+                        return None;
+                    }
+                }
+                state.last_move_at = Some(now);
+                state.last_norm = Some((nx, ny));
                 Some(shader::Action::publish(VideoInputMessage::Events(vec![
-                    input::mouse_move(nx, ny, 0),
+                    input::mouse_move(nx, ny, self.stream),
                 ])))
             }
             mouse::Event::ButtonPressed(btn) => {
-                let _ = cursor.position_in(bounds)?;
+                let pos = cursor.position_in(bounds)?;
                 let mapped = map_mouse_button(*btn)?;
+                let mut events = Vec::with_capacity(2);
+                if let Some((nx, ny)) = fit.to_normalized(pos.x, pos.y) {
+                    state.last_move_at = Some(Instant::now());
+                    state.last_norm = Some((nx, ny));
+                    events.push(input::mouse_move(nx, ny, self.stream));
+                }
+                events.push(input::mouse_button(mapped, true));
                 Some(
-                    shader::Action::publish(VideoInputMessage::Events(vec![
-                        input::mouse_button(mapped, true),
-                    ]))
-                    .and_capture(),
+                    shader::Action::publish(VideoInputMessage::Events(events))
+                        .and_capture(),
                 )
             }
             mouse::Event::ButtonReleased(btn) => {
@@ -153,11 +182,14 @@ pub struct RemoteVideoPrimitive {
     sharpen: f32,
 }
 
-/// 持久化在 `shader::Storage` 中的 `wgpu` 渲染管线与 NV12 双纹理资源。
-pub struct VideoGpuPipeline {
-    render_pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+impl RemoteVideoPrimitive {
+    fn slot_key(&self) -> usize {
+        Arc::as_ptr(&self.frame_slot) as usize
+    }
+}
+
+/// 单个会话独立的 GPU 纹理与 Uniform 资源，避免多标签/Popout 窗口串台。
+struct SessionGpuState {
     uniform_buffer: wgpu::Buffer,
     y_texture: wgpu::Texture,
     uv_texture: wgpu::Texture,
@@ -166,6 +198,62 @@ pub struct VideoGpuPipeline {
     uploaded_gen: u64,
     has_frame: bool,
     color_mode: u32,
+}
+
+impl SessionGpuState {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("airhand-video-uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (y_texture, uv_texture, bind_group) =
+            create_nv12_textures(device, layout, sampler, &uniform_buffer, 2, 2);
+        Self {
+            uniform_buffer,
+            y_texture,
+            uv_texture,
+            bind_group,
+            tex_size: (2, 2),
+            uploaded_gen: 0,
+            has_frame: false,
+            color_mode: 0,
+        }
+    }
+
+    fn ensure_textures(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) {
+        let w = width.max(2);
+        let h = height.max(2);
+        if self.tex_size == (w, h) {
+            return;
+        }
+        let (y_tex, uv_tex, bg) =
+            create_nv12_textures(device, layout, sampler, &self.uniform_buffer, w, h);
+        self.y_texture = y_tex;
+        self.uv_texture = uv_tex;
+        self.bind_group = bg;
+        self.tex_size = (w, h);
+    }
+}
+
+/// 持久化在 `shader::Storage` 中的 `wgpu` 渲染管线与按会话隔离的 NV12 双纹理池。
+pub struct VideoGpuPipeline {
+    render_pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    sessions: HashMap<usize, SessionGpuState>,
 }
 
 impl VideoGpuPipeline {
@@ -258,61 +346,12 @@ impl VideoGpuPipeline {
             ..Default::default()
         });
 
-        let init_uniforms = Uniforms {
-            video_rect: [0.0, 0.0, 1.0, 1.0],
-            texel_size: [1.0 / 2.0, 1.0 / 2.0],
-            sharpen_strength: 0.0,
-            color_mode: 0,
-            has_frame: 0,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("airhand-video-uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let (y_texture, uv_texture, bind_group) =
-            create_nv12_textures(device, &bind_group_layout, &sampler, &uniform_buffer, 2, 2);
-
-        let _ = init_uniforms;
-
         Self {
             render_pipeline,
             bind_group_layout,
             sampler,
-            uniform_buffer,
-            y_texture,
-            uv_texture,
-            bind_group,
-            tex_size: (2, 2),
-            uploaded_gen: 0,
-            has_frame: false,
-            color_mode: 0,
+            sessions: HashMap::new(),
         }
-    }
-
-    fn ensure_textures(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let w = width.max(2);
-        let h = height.max(2);
-        if self.tex_size == (w, h) {
-            return;
-        }
-        let (y_tex, uv_tex, bg) = create_nv12_textures(
-            device,
-            &self.bind_group_layout,
-            &self.sampler,
-            &self.uniform_buffer,
-            w,
-            h,
-        );
-        self.y_texture = y_tex;
-        self.uv_texture = uv_tex;
-        self.bind_group = bg;
-        self.tex_size = (w, h);
     }
 }
 
@@ -397,24 +436,35 @@ impl shader::Primitive for RemoteVideoPrimitive {
         bounds: &Rectangle,
         _viewport: &Viewport,
     ) {
+        let key = self.slot_key();
         let current_gen = self.frame_slot.generation();
-        if current_gen != pipeline.uploaded_gen {
+        let layout = &pipeline.bind_group_layout;
+        let sampler = &pipeline.sampler;
+        if pipeline.sessions.len() >= 4 && !pipeline.sessions.contains_key(&key) {
+            pipeline.sessions.clear();
+        }
+        let sess = pipeline
+            .sessions
+            .entry(key)
+            .or_insert_with(|| SessionGpuState::new(device, layout, sampler));
+
+        if current_gen != sess.uploaded_gen {
             let (latest_gen, maybe_frame) = self.frame_slot.latest();
-            pipeline.uploaded_gen = latest_gen;
+            sess.uploaded_gen = latest_gen;
 
             match maybe_frame {
                 Some(frame) => {
-                    pipeline.color_mode = match frame.color_space {
+                    sess.color_mode = match frame.color_space {
                         ColorSpace::Bt709Limited => 0,
                         ColorSpace::Bt709Full => 1,
                         ColorSpace::Bt601Limited => 2,
                         ColorSpace::Bt2020Limited => 3,
                     };
                     if let FrameData::Cpu(planes) = &frame.data {
-                        pipeline.ensure_textures(device, planes.width, planes.height);
+                        sess.ensure_textures(device, layout, sampler, planes.width, planes.height);
                         queue.write_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: &pipeline.y_texture,
+                                texture: &sess.y_texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
@@ -436,7 +486,7 @@ impl shader::Primitive for RemoteVideoPrimitive {
                         let uv_h = planes.height.div_ceil(2);
                         queue.write_texture(
                             wgpu::TexelCopyTextureInfo {
-                                texture: &pipeline.uv_texture,
+                                texture: &sess.uv_texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d::ZERO,
                                 aspect: wgpu::TextureAspect::All,
@@ -453,28 +503,28 @@ impl shader::Primitive for RemoteVideoPrimitive {
                                 depth_or_array_layers: 1,
                             },
                         );
-                        pipeline.has_frame = true;
+                        sess.has_frame = true;
                     }
                 }
                 None => {
-                    pipeline.has_frame = false;
+                    sess.has_frame = false;
                 }
             }
         }
 
-        let (tex_w, tex_h) = pipeline.tex_size;
+        let (tex_w, tex_h) = sess.tex_size;
         let fit = VideoFit::contain(bounds.width, bounds.height, tex_w, tex_h);
         let uniforms = Uniforms {
             video_rect: fit.normalized_rect(bounds.width, bounds.height),
             texel_size: [1.0 / tex_w.max(1) as f32, 1.0 / tex_h.max(1) as f32],
             sharpen_strength: self.sharpen.clamp(0.0, 1.0),
-            color_mode: pipeline.color_mode,
-            has_frame: u32::from(pipeline.has_frame),
+            color_mode: sess.color_mode,
+            has_frame: u32::from(sess.has_frame),
             _pad0: 0,
             _pad1: 0,
             _pad2: 0,
         };
-        queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&sess.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
     }
 
     fn render(
@@ -484,6 +534,9 @@ impl shader::Primitive for RemoteVideoPrimitive {
         target: &wgpu::TextureView,
         clip_bounds: &Rectangle<u32>,
     ) {
+        let Some(sess) = pipeline.sessions.get(&self.slot_key()) else {
+            return;
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("airhand-video-render-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -515,7 +568,7 @@ impl shader::Primitive for RemoteVideoPrimitive {
             1.0,
         );
         pass.set_pipeline(&pipeline.render_pipeline);
-        pass.set_bind_group(0, &pipeline.bind_group, &[]);
+        pass.set_bind_group(0, &sess.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -536,10 +589,16 @@ impl VideoGpuPipeline {
         let FrameData::Cpu(planes) = &frame.data else {
             panic!("expected CPU NV12 frame");
         };
-        pipeline.ensure_textures(device, planes.width, planes.height);
+        let layout = &pipeline.bind_group_layout;
+        let sampler = &pipeline.sampler;
+        let sess = pipeline
+            .sessions
+            .entry(1)
+            .or_insert_with(|| SessionGpuState::new(device, layout, sampler));
+        sess.ensure_textures(device, layout, sampler, planes.width, planes.height);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &pipeline.y_texture,
+                texture: &sess.y_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -560,7 +619,7 @@ impl VideoGpuPipeline {
         let uv_h = planes.height.div_ceil(2);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &pipeline.uv_texture,
+                texture: &sess.uv_texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -589,7 +648,7 @@ impl VideoGpuPipeline {
             _pad1: 0,
             _pad2: 0,
         };
-        queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(&sess.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen-target"),
@@ -635,7 +694,7 @@ impl VideoGpuPipeline {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&pipeline.render_pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            pass.set_bind_group(0, &sess.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         encoder.copy_texture_to_buffer(

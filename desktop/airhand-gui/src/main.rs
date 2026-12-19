@@ -11,7 +11,7 @@ mod video_shader;
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use airhand_controller::input;
@@ -26,6 +26,7 @@ use airhand_host::i18n::{self, Lang};
 use airhand_host::status::AppStatus;
 use airhand_host::theme::Theme as AppTheme;
 use airhand_host::{BACKGROUND_ARG, ChannelEventSink, HostRuntime, PairingCmd};
+use iced::futures::SinkExt;
 use iced::keyboard;
 use iced::widget::{canvas, column, container, shader, stack, text};
 use iced::{Element, Length, Subscription, Task, Theme, window};
@@ -37,10 +38,37 @@ use tray::{SystemTray, TrayAction};
 use ui::ViewCtx;
 use video_shader::{RemoteVideoProgram, VideoInputMessage};
 
+static ACTIVATE_RX: OnceLock<Mutex<Option<mpsc::UnboundedReceiver<()>>>> = OnceLock::new();
+
 fn main() -> iced::Result {
-    tracing_subscriber::fmt()
-        .with_env_filter("info,quinn=warn,wgpu=warn")
-        .init();
+    // Windows GUI 子系统无控制台，将日志写入程序同目录 airhand.log 便于排查连接与键鼠注入问题
+    let log_file = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("airhand.log")))
+        .and_then(|p| std::fs::File::create(p).ok());
+    if let Some(file) = log_file {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info,quinn=warn,wgpu=warn")
+            .with_ansi(false)
+            .with_writer(Mutex::new(file))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info,quinn=warn,wgpu=warn")
+            .try_init();
+    }
+
+    // 单实例锁：重复启动时自动唤醒已有实例的主窗口并立即退出，避免端口/管道/配置冲突
+    let start_in_background = std::env::args().any(|a| a == BACKGROUND_ARG);
+    let Some(instance_guard) = airhand_host::single_instance::acquire(!start_in_background) else {
+        tracing::info!("another Airhand instance is already running; exiting");
+        return Ok(());
+    };
+    let (activate_tx, activate_rx) = mpsc::unbounded_channel::<()>();
+    instance_guard.on_activate(move || {
+        let _ = activate_tx.send(());
+    });
+    let _ = ACTIVATE_RX.set(Mutex::new(Some(activate_rx)));
 
     #[cfg(windows)]
     {
@@ -48,11 +76,13 @@ fn main() -> iced::Result {
         airhand_host::host::capture::ignore_gpu_preference();
     }
 
-    iced::daemon(AirhandApp::boot, AirhandApp::update, AirhandApp::view)
+    let res = iced::daemon(AirhandApp::boot, AirhandApp::update, AirhandApp::view)
         .title(AirhandApp::title)
         .theme(AirhandApp::theme)
         .subscription(AirhandApp::subscription)
-        .run()
+        .run();
+    drop(instance_guard);
+    res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,14 +125,19 @@ pub struct SessionTabState {
     pub privacy_on: bool,
     pub direct: bool,
     pub rtt_ms: Option<f32>,
+    pub codec_name: &'static str,
     pub decoder_name: &'static str,
     pub resolution: (u32, u32),
     pub fps: f32,
+    pub bitrate_kbps: f32,
+    pub bytes_in_window: u64,
+    pub avsync_ms: i64,
     pub frame_counter: u32,
     pub fps_window_start: Instant,
     pub annotate_mode: bool,
     pub annotation_gen: u32,
     pub strokes: Vec<LocalStroke>,
+    pub host_notice: Option<String>,
 }
 
 #[derive(Clone)]
@@ -136,18 +171,20 @@ struct AirhandApp {
     lang: Lang,
     fullscreen: bool,
     toolbar_visible: bool,
+    show_stats_hud: bool,
     copy_hint: Option<String>,
 
     // 模态弹窗
     modal: Option<ActiveModal>,
     modal_pin_input: String,
 
-    // 本机被控端 + 系统托盘
+    // 本机被控端 + 系统托盘 + 单实例激活通道
     host: HostRuntime,
     host_status: AppStatus,
     host_rx: RxSlot<AppStatus>,
     tray: Option<SystemTray>,
     tray_rx: RxSlot<TrayAction>,
+    activate_rx: RxSlot<()>,
 
     // 多会话控制端
     controller: NativeController,
@@ -160,6 +197,7 @@ struct AirhandApp {
     server_edit: String,
     server_fp_edit: String,
     server_save_msg: Option<String>,
+    server_save_is_err: bool,
     code_input: String,
     pairing_input: String,
     audio_enabled: bool,
@@ -168,6 +206,8 @@ struct AirhandApp {
 
     // 远程终端状态
     terminal: TerminalState,
+    terminal_sid: Option<u32>,
+    terminal_offset: u64,
 
     server_state: String,
     session_status: String,
@@ -182,6 +222,7 @@ pub enum Message {
     ToggleMaximize(window::Id),
     ToggleFullscreen(window::Id),
     ToggleToolbar,
+    ToggleStatsHud,
     CloseWindowRequest(window::Id),
     SwitchTab(PageTab),
     OpenPopout,
@@ -217,7 +258,7 @@ pub enum Message {
     ConnectPressed,
     DisconnectSession(u32),
     VideoInput(u32, VideoInputMessage),
-    KeyEvent(keyboard::Event),
+    KeyEvent(window::Id, keyboard::Event),
     Controller(ControllerEvent),
 }
 
@@ -230,7 +271,12 @@ impl AirhandApp {
             .expect("build airhand tokio runtime");
 
         let settings = config::settings();
-        let (identity, _) = config::controller_identity();
+        let (identity, new_ctrl_key) = config::controller_identity();
+        if let Some(sealed) = new_ctrl_key {
+            if let Err(e) = config::save_controller_key(&sealed) {
+                tracing::warn!("failed to save controller identity key: {e:#}");
+            }
+        }
         let server = settings.server.clone();
         let server_fp = settings.server_fp.clone();
         let parsed_fp = parse_fingerprint(&server_fp).ok().flatten();
@@ -279,6 +325,11 @@ impl AirhandApp {
             open_task.map(|_| Message::WindowOpened)
         };
 
+        let activate_rx = ACTIVATE_RX
+            .get()
+            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
+            .unwrap_or_else(|| mpsc::unbounded_channel().1);
+
         (
             Self {
                 rt,
@@ -288,6 +339,7 @@ impl AirhandApp {
                 lang,
                 fullscreen: false,
                 toolbar_visible: true,
+                show_stats_hud: false,
                 copy_hint: None,
                 modal: None,
                 modal_pin_input: String::new(),
@@ -296,6 +348,7 @@ impl AirhandApp {
                 host_rx: RxSlot::new(1, host_rx),
                 tray,
                 tray_rx: RxSlot::new(2, tray_rx),
+                activate_rx: RxSlot::new(4, activate_rx),
                 controller,
                 event_rx: RxSlot::new(3, ctrl_rx),
                 sessions: Vec::new(),
@@ -304,6 +357,7 @@ impl AirhandApp {
                 server_edit: server,
                 server_fp_edit: server_fp,
                 server_save_msg: None,
+                server_save_is_err: false,
                 code_input: String::new(),
                 pairing_input: String::new(),
                 audio_enabled: settings.play_remote_sound,
@@ -314,6 +368,8 @@ impl AirhandApp {
                     t.feed(b"Airhand Remote Terminal ready.\r\n");
                     t
                 },
+                terminal_sid: None,
+                terminal_offset: 0,
                 server_state: "Connecting…".into(),
                 session_status: "Idle".into(),
             },
@@ -331,8 +387,9 @@ impl AirhandApp {
             .iter()
             .find(|(_, kind)| **kind == WindowKind::Main)
         {
-            return window::gain_focus(id);
+            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
         }
+        self.fullscreen = false;
         let (id, task) = window::open(window::Settings {
             size: iced::Size::new(1160.0, 760.0),
             decorations: false,
@@ -344,7 +401,12 @@ impl AirhandApp {
 
     fn restart_controller_for_server(&mut self, server: String, fp_str: &str) {
         let parsed_fp = parse_fingerprint(fp_str).ok().flatten();
-        let (identity, _) = config::controller_identity();
+        let (identity, new_ctrl_key) = config::controller_identity();
+        if let Some(sealed) = new_ctrl_key {
+            if let Err(e) = config::save_controller_key(&sealed) {
+                tracing::warn!("failed to save controller identity key: {e:#}");
+            }
+        }
         let (device_name, _) = airhand_host::sysinfo::host_identity();
         let tx = self.controller.event_sender();
         self.controller.disconnect_all();
@@ -364,11 +426,20 @@ impl AirhandApp {
     }
 
     fn remember_connected_device(&mut self, info: &SessionInfo) {
+        let clean_code: String = info.code.chars().filter(|c| c.is_ascii_digit()).collect();
+        if clean_code.is_empty() {
+            return;
+        }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        if let Some(existing) = self.devices.iter_mut().find(|d| d.code == info.code) {
+        if let Some(existing) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.code == clean_code && (d.server.is_empty() || d.server == self.server_input))
+        {
+            existing.server = self.server_input.clone();
             existing.name = info.host_name.clone();
             existing.os = info.host_os.clone();
             existing.host_key = Some(info.host_key.clone());
@@ -379,7 +450,7 @@ impl AirhandApp {
                 0,
                 Device {
                     server: self.server_input.clone(),
-                    code: info.code.clone(),
+                    code: clean_code,
                     alias: None,
                     name: info.host_name.clone(),
                     os: info.host_os.clone(),
@@ -397,10 +468,13 @@ impl AirhandApp {
             self.devices.truncate(airhand_host::devices::MAX);
         }
         let snapshot = self.devices.clone();
-        std::thread::spawn(move || {
-            if let Ok(for_file) = devices::for_file(snapshot) {
-                let _ = config::save_devices(&for_file);
+        std::thread::spawn(move || match devices::for_file(snapshot) {
+            Ok(for_file) => {
+                if let Err(e) = config::save_devices(&for_file) {
+                    tracing::warn!("failed to save devices to config.toml: {e:#}");
+                }
             }
+            Err(e) => tracing::warn!("failed to encode devices for config.toml: {e:#}"),
         });
     }
 
@@ -408,7 +482,15 @@ impl AirhandApp {
         match message {
             Message::WindowOpened => Task::none(),
             Message::WindowClosed(id) => {
-                self.windows.remove(&id);
+                let closed_kind = self.windows.remove(&id);
+                if matches!(closed_kind, Some(WindowKind::Main)) {
+                    self.fullscreen = false;
+                } else if matches!(closed_kind, Some(WindowKind::Terminal)) {
+                    if let Some(sid) = self.terminal_sid.take() {
+                        self.controller.terminal_close(sid, 1);
+                    }
+                    self.terminal_offset = 0;
+                }
                 if self.tray.is_none() && self.windows.is_empty() {
                     airhand_host::set_exiting(true);
                     return iced::exit();
@@ -433,6 +515,10 @@ impl AirhandApp {
                 self.toolbar_visible = !self.toolbar_visible;
                 Task::none()
             }
+            Message::ToggleStatsHud => {
+                self.show_stats_hud = !self.show_stats_hud;
+                Task::none()
+            }
             Message::CloseWindowRequest(id) => window::close(id),
             Message::SwitchTab(tab) => {
                 self.active_tab = tab;
@@ -441,7 +527,7 @@ impl AirhandApp {
             }
             Message::CopyHostCode => {
                 if let Some(c) = self.host_status.host.code {
-                    let text = format!("{c:09}");
+                    let text = format!("{c:06}");
                     self.copy_hint = Some(match self.lang {
                         Lang::Zh => format!("已复制控制码：{text}"),
                         Lang::En => format!("Copied host code: {text}"),
@@ -477,17 +563,27 @@ impl AirhandApp {
             }
             Message::SaveServerConfig => {
                 match ServerChoice::new(self.server_edit.trim(), self.server_fp_edit.trim()) {
-                    Ok(choice) => {
-                        let server = choice.server.clone();
-                        let fp = choice.fingerprint.clone();
-                        let _ = config::set_server(&choice);
-                        self.restart_controller_for_server(server, &fp);
-                        self.server_save_msg = Some(match self.lang {
-                            Lang::Zh => "已保存并切换中转服务器".into(),
-                            Lang::En => "Saved & switched relay server".into(),
-                        });
-                    }
+                    Ok(choice) => match config::set_server(&choice) {
+                        Ok(()) => {
+                            let server = choice.server.clone();
+                            let fp = choice.fingerprint.clone();
+                            self.restart_controller_for_server(server, &fp);
+                            self.server_save_is_err = false;
+                            self.server_save_msg = Some(match self.lang {
+                                Lang::Zh => "已保存并切换中转服务器".into(),
+                                Lang::En => "Saved & switched relay server".into(),
+                            });
+                        }
+                        Err(e) => {
+                            self.server_save_is_err = true;
+                            self.server_save_msg = Some(match self.lang {
+                                Lang::Zh => format!("写入 config.toml 失败：{e:#}"),
+                                Lang::En => format!("Failed to write config.toml: {e:#}"),
+                            });
+                        }
+                    },
                     Err(e) => {
+                        self.server_save_is_err = true;
                         self.server_save_msg = Some(format!("Invalid server config: {e}"));
                     }
                 }
@@ -498,12 +594,23 @@ impl AirhandApp {
                 self.server_edit = def.default_server.clone();
                 self.server_fp_edit = def.default_fingerprint.clone();
                 if let Ok(choice) = ServerChoice::new(&self.server_edit, &self.server_fp_edit) {
-                    let _ = config::set_server(&choice);
-                    self.restart_controller_for_server(choice.server, &choice.fingerprint);
-                    self.server_save_msg = Some(match self.lang {
-                        Lang::Zh => "已恢复默认中转服务器".into(),
-                        Lang::En => "Reset to default relay server".into(),
-                    });
+                    match config::set_server(&choice) {
+                        Ok(()) => {
+                            self.restart_controller_for_server(choice.server, &choice.fingerprint);
+                            self.server_save_is_err = false;
+                            self.server_save_msg = Some(match self.lang {
+                                Lang::Zh => "已恢复默认中转服务器".into(),
+                                Lang::En => "Reset to default relay server".into(),
+                            });
+                        }
+                        Err(e) => {
+                            self.server_save_is_err = true;
+                            self.server_save_msg = Some(match self.lang {
+                                Lang::Zh => format!("写入 config.toml 失败：{e:#}"),
+                                Lang::En => format!("Failed to write config.toml: {e:#}"),
+                            });
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -523,6 +630,7 @@ impl AirhandApp {
                         dev.code,
                         None,
                         dev.host_key,
+                        dev.resume,
                         dev.quality
                             .unwrap_or_else(|| ui::preset_to_quality(self.quality_preset)),
                         self.audio_enabled,
@@ -545,6 +653,8 @@ impl AirhandApp {
             Message::SelectDisplay(sid, index) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.sid == sid) {
                     s.current_display = index;
+                    // Command::Display 单屏切换模式下视频流下标恒为 0
+                    s.video_program.stream = 0;
                 }
                 self.controller.select_display(sid, index);
                 Task::none()
@@ -586,6 +696,7 @@ impl AirhandApp {
                             code,
                             Some(pin),
                             host_key,
+                            None,
                             ui::preset_to_quality(self.quality_preset),
                             self.audio_enabled,
                         );
@@ -598,6 +709,7 @@ impl AirhandApp {
                     self.session_status = format!("Reconnecting to {code} (trusting new key)…");
                     self.controller.connect(
                         code,
+                        None,
                         None,
                         None,
                         ui::preset_to_quality(self.quality_preset),
@@ -660,6 +772,24 @@ impl AirhandApp {
                 task.map(|_| Message::WindowOpened)
             }
             Message::OpenTerminal => {
+                let target_sid = match self.active_tab {
+                    PageTab::Session(sid) => Some(sid),
+                    _ => self.sessions.first().map(|s| s.sid),
+                };
+                if let Some(sid) = target_sid {
+                    self.terminal_sid = Some(sid);
+                    self.terminal_offset = 0;
+                    let (cols, rows) = self.terminal.dimensions();
+                    self.controller
+                        .terminal_open(sid, 1, cols as u16, rows as u16);
+                }
+                if let Some((&id, _)) = self
+                    .windows
+                    .iter()
+                    .find(|(_, kind)| **kind == WindowKind::Terminal)
+                {
+                    return window::gain_focus(id);
+                }
                 let (id, task) = window::open(window::Settings {
                     size: iced::Size::new(820.0, 520.0),
                     ..Default::default()
@@ -742,11 +872,17 @@ impl AirhandApp {
                         .iter()
                         .find(|d| d.code == code)
                         .and_then(|d| d.host_key.clone());
+                    let resume = self
+                        .devices
+                        .iter()
+                        .find(|d| d.code == code)
+                        .and_then(|d| d.resume.clone());
                     self.session_status = format!("Connecting to {code}…");
                     self.controller.connect(
                         code,
                         pairing,
                         host_key,
+                        resume,
                         ui::preset_to_quality(self.quality_preset),
                         self.audio_enabled,
                     );
@@ -766,32 +902,82 @@ impl AirhandApp {
                 Task::none()
             }
             Message::VideoInput(sid, VideoInputMessage::Events(events)) => {
+                if events
+                    .iter()
+                    .any(|e| matches!(e, airhand_controller::InputEvent::MouseButton { down: true, .. }))
+                {
+                    tracing::info!(sid, count = events.len(), "sending mouse button input");
+                }
                 self.controller.send_input(sid, events);
                 Task::none()
             }
-            Message::KeyEvent(ev) => {
-                if self.modal.is_none() {
-                    if let PageTab::Session(sid) = self.active_tab {
+            Message::KeyEvent(win_id, ev) => {
+                match self.windows.get(&win_id).copied() {
+                    Some(WindowKind::Terminal) => {
+                        if let (Some(sid), keyboard::Event::KeyPressed { key, text, modifiers, .. }) =
+                            (self.terminal_sid, ev)
+                        {
+                            let data = match key.as_ref() {
+                                keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                                    Some("\r".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::Backspace) => {
+                                    Some("\x7f".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::Tab) => {
+                                    Some("\t".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                                    Some("\x1b".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                                    Some("\x1b[A".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                                    Some("\x1b[B".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                                    Some("\x1b[C".to_string())
+                                }
+                                keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+                                    Some("\x1b[D".to_string())
+                                }
+                                keyboard::Key::Character(c)
+                                    if modifiers.control() && c.len() == 1 =>
+                                {
+                                    let b = c.as_bytes()[0].to_ascii_lowercase();
+                                    if b.is_ascii_lowercase() {
+                                        Some(((b - b'a' + 1) as char).to_string())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => text.map(|t| t.to_string()).filter(|s| !s.is_empty()),
+                            };
+                            if let Some(d) = data {
+                                self.controller.terminal_input(sid, 1, d);
+                            }
+                        }
+                    }
+                    Some(WindowKind::Popout(sid)) => {
                         if let Some(s) = self.sessions.iter().find(|s| s.sid == sid) {
                             if s.video_program.interactive {
-                                match ev {
-                                    keyboard::Event::KeyPressed { physical_key, .. } => {
-                                        if let Some(code) = keymap::physical_to_w3c(physical_key) {
-                                            self.controller
-                                                .send_input(sid, vec![input::key(code, true)]);
-                                        }
+                                self.forward_session_key(sid, ev);
+                            }
+                        }
+                    }
+                    Some(WindowKind::Main) => {
+                        if self.modal.is_none() {
+                            if let PageTab::Session(sid) = self.active_tab {
+                                if let Some(s) = self.sessions.iter().find(|s| s.sid == sid) {
+                                    if s.video_program.interactive {
+                                        self.forward_session_key(sid, ev);
                                     }
-                                    keyboard::Event::KeyReleased { physical_key, .. } => {
-                                        if let Some(code) = keymap::physical_to_w3c(physical_key) {
-                                            self.controller
-                                                .send_input(sid, vec![input::key(code, false)]);
-                                        }
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
                     }
+                    None => {}
                 }
                 Task::none()
             }
@@ -830,14 +1016,19 @@ impl AirhandApp {
                             privacy_on: false,
                             direct: false,
                             rtt_ms: None,
+                            codec_name: "-",
                             decoder_name: "-",
                             resolution: (0, 0),
                             fps: 0.0,
+                            bitrate_kbps: 0.0,
+                            bytes_in_window: 0,
+                            avsync_ms: 0,
                             frame_counter: 0,
                             fps_window_start: Instant::now(),
                             annotate_mode: false,
                             annotation_gen: 0,
                             strokes: Vec::new(),
+                            host_notice: None,
                         });
                         self.session_status = format!("Connected: {}", info.host_name);
                         self.active_tab = PageTab::Session(sid);
@@ -862,17 +1053,23 @@ impl AirhandApp {
                         width,
                         height,
                         decoder,
+                        codec,
+                        rx_bytes_delta,
                         ..
                     } => {
                         if let Some(s) = self.sessions.iter_mut().find(|s| s.sid == sid) {
                             s.resolution = (width, height);
                             s.decoder_name = decoder;
-                            let _ = s.avsync.drift_ms();
+                            s.codec_name = codec;
+                            s.avsync_ms = s.avsync.drift_ms();
                             s.frame_counter += 1;
+                            s.bytes_in_window = s.bytes_in_window.saturating_add(rx_bytes_delta);
                             let elapsed = s.fps_window_start.elapsed().as_secs_f32();
                             if elapsed >= 0.5 {
                                 s.fps = s.frame_counter as f32 / elapsed;
+                                s.bitrate_kbps = (s.bytes_in_window as f32 * 8.0) / elapsed / 1000.0;
                                 s.frame_counter = 0;
+                                s.bytes_in_window = 0;
                                 s.fps_window_start = Instant::now();
                             }
                         }
@@ -883,15 +1080,33 @@ impl AirhandApp {
                                 SessionEvent::Hello {
                                     displays, current, ..
                                 } => {
+                                    tracing::info!(sid, count = displays.len(), current, "host hello displays");
                                     let _ = ui::format_display_list(&displays);
                                     s.displays = displays;
                                     s.current_display = current;
+                                    s.video_program.stream = 0;
                                 }
                                 SessionEvent::Displays {
                                     displays, current, ..
                                 } => {
+                                    tracing::info!(sid, count = displays.len(), current, "host displays changed");
                                     s.displays = displays;
                                     s.current_display = current;
+                                    s.video_program.stream = 0;
+                                }
+                                SessionEvent::Encoder {
+                                    stream,
+                                    codec,
+                                    name,
+                                    width,
+                                    height,
+                                    ..
+                                } => {
+                                    tracing::info!(sid, stream, ?codec, %name, width, height, "host video encoder ready");
+                                }
+                                SessionEvent::Notice { notice } => {
+                                    tracing::warn!(sid, ?notice, "host session notice");
+                                    s.host_notice = Some(format!("{notice:?}"));
                                 }
                                 SessionEvent::Stats {
                                     direct, rtt_ms, ..
@@ -911,8 +1126,21 @@ impl AirhandApp {
                                 SessionEvent::Annotation { generation } => {
                                     s.annotation_gen = generation;
                                 }
-                                SessionEvent::TerminalOutput { data, .. } => {
+                                SessionEvent::TerminalOpened { offset, .. } => {
+                                    self.terminal_offset = offset;
+                                }
+                                SessionEvent::TerminalOutput { term, data, bytes } => {
                                     self.terminal.feed(data.as_bytes());
+                                    self.terminal_offset =
+                                        self.terminal_offset.saturating_add(bytes as u64);
+                                    self.controller
+                                        .terminal_ack(sid, term, self.terminal_offset);
+                                }
+                                SessionEvent::ViewOnly { on, locked } => {
+                                    tracing::info!(sid, on, locked, "session view_only updated");
+                                    if on || locked {
+                                        self.session_status = "View-only mode active".into();
+                                    }
                                 }
                                 SessionEvent::Closed { reason, .. } => {
                                     self.session_status = format!("Closed: {reason:?}");
@@ -977,6 +1205,7 @@ impl AirhandApp {
                     color_rgb: 0xff3b30,
                     width: 4,
                     video_size: sess.resolution,
+                    interactive: sess.annotate_mode,
                 })
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -999,6 +1228,7 @@ impl AirhandApp {
             dark,
             fullscreen: self.fullscreen,
             toolbar_visible: self.toolbar_visible,
+            show_stats_hud: self.show_stats_hud,
             lang: self.lang,
             app_theme: self.app_theme,
             active_tab: self.active_tab,
@@ -1009,6 +1239,7 @@ impl AirhandApp {
             server_edit: &self.server_edit,
             server_fp_edit: &self.server_fp_edit,
             server_save_msg: self.server_save_msg.as_deref(),
+            server_save_is_err: self.server_save_is_err,
             code_input: &self.code_input,
             pairing_input: &self.pairing_input,
             audio_enabled: self.audio_enabled,
@@ -1018,7 +1249,6 @@ impl AirhandApp {
             sessions: &self.sessions,
             devices: &self.devices,
             copy_hint: self.copy_hint.as_deref(),
-            modal: self.modal.as_ref(),
             modal_pin_input: &self.modal_pin_input,
         };
 
@@ -1075,6 +1305,24 @@ impl AirhandApp {
         }
     }
 
+    fn forward_session_key(&self, sid: u32, ev: keyboard::Event) {
+        match ev {
+            keyboard::Event::KeyPressed { physical_key, .. } => {
+                if let Some(code) = keymap::physical_to_w3c(physical_key) {
+                    self.controller
+                        .send_input(sid, vec![input::key(code, true)]);
+                }
+            }
+            keyboard::Event::KeyReleased { physical_key, .. } => {
+                if let Some(code) = keymap::physical_to_w3c(physical_key) {
+                    self.controller
+                        .send_input(sid, vec![input::key(code, false)]);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let host_sub = Subscription::run_with(self.host_rx.clone(), |slot| {
             let rx = slot.rx.lock().unwrap().take();
@@ -1084,7 +1332,9 @@ impl AirhandApp {
                     return;
                 };
                 while let Some(st) = rx.recv().await {
-                    let _ = output.try_send(Message::HostStatus(st));
+                    if output.send(Message::HostStatus(st)).await.is_err() {
+                        break;
+                    }
                 }
             })
         });
@@ -1097,7 +1347,24 @@ impl AirhandApp {
                     return;
                 };
                 while let Some(act) = rx.recv().await {
-                    let _ = output.try_send(Message::Tray(act));
+                    if output.send(Message::Tray(act)).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+
+        let activate_sub = Subscription::run_with(self.activate_rx.clone(), |slot| {
+            let rx = slot.rx.lock().unwrap().take();
+            iced::stream::channel(8, async move |mut output| {
+                let Some(mut rx) = rx else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                while rx.recv().await.is_some() {
+                    if output.send(Message::Tray(TrayAction::ShowMain)).await.is_err() {
+                        break;
+                    }
                 }
             })
         });
@@ -1110,19 +1377,30 @@ impl AirhandApp {
                     return;
                 };
                 while let Some(ev) = rx.recv().await {
-                    let _ = output.try_send(Message::Controller(ev));
+                    if output.send(Message::Controller(ev)).await.is_err() {
+                        break;
+                    }
                 }
             })
         });
 
-        let keyboard_sub = iced::event::listen_with(|ev, _status, _window| match ev {
-            iced::Event::Keyboard(k) => Some(Message::KeyEvent(k)),
+        let keyboard_sub = iced::event::listen_with(|ev, status, win_id| match (ev, status) {
+            (iced::Event::Keyboard(k), iced::event::Status::Ignored) => {
+                Some(Message::KeyEvent(win_id, k))
+            }
             _ => None,
         });
 
         let window_sub = window::close_events().map(Message::WindowClosed);
 
-        Subscription::batch([host_sub, tray_sub, controller_sub, keyboard_sub, window_sub])
+        Subscription::batch([
+            host_sub,
+            tray_sub,
+            activate_sub,
+            controller_sub,
+            keyboard_sub,
+            window_sub,
+        ])
     }
 }
 

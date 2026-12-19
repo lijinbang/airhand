@@ -133,21 +133,43 @@ impl<'a, Message> canvas::Program<Message> for TerminalCanvas<'a> {
                 break;
             }
             let line = Line(r as i32);
-            let mut row_str = String::with_capacity(cols);
-            let mut row_fg = Color::from_rgb8(226, 232, 240);
+            // 按相同前景色分段绘制，避免整行被最后一个非空字符染成同一颜色
+            let mut seg_start = 0usize;
+            let mut seg_text = String::new();
+            let mut seg_fg = Color::from_rgb8(226, 232, 240);
             for c in 0..cols {
                 let cell = &grid[line][Column(c)];
-                if c == 0 || cell.c != ' ' {
-                    row_fg = ansi_to_color(cell.fg, true);
+                let fg = ansi_to_color(cell.fg, true);
+                if seg_text.is_empty() {
+                    seg_start = c;
+                    seg_fg = fg;
+                    seg_text.push(cell.c);
+                } else if fg == seg_fg {
+                    seg_text.push(cell.c);
+                } else {
+                    let trimmed = seg_text.trim_end();
+                    if !trimmed.is_empty() {
+                        frame.fill_text(Text {
+                            content: trimmed.to_string(),
+                            position: Point::new(pad_x + seg_start as f32 * cell_w, y),
+                            color: seg_fg,
+                            size: self.font_size.into(),
+                            font: Font::MONOSPACE,
+                            ..Text::default()
+                        });
+                    }
+                    seg_text.clear();
+                    seg_start = c;
+                    seg_fg = fg;
+                    seg_text.push(cell.c);
                 }
-                row_str.push(cell.c);
             }
-            let trimmed = row_str.trim_end();
+            let trimmed = seg_text.trim_end();
             if !trimmed.is_empty() {
                 frame.fill_text(Text {
                     content: trimmed.to_string(),
-                    position: Point::new(pad_x, y),
-                    color: row_fg,
+                    position: Point::new(pad_x + seg_start as f32 * cell_w, y),
+                    color: seg_fg,
                     size: self.font_size.into(),
                     font: Font::MONOSPACE,
                     ..Text::default()
