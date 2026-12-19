@@ -83,8 +83,9 @@ Section "MainSection" SEC_MAIN
   Pop $0
   Sleep 500
 
-  ; 写入主程序（升级时不会覆盖已有 config.toml）
+  ; 写入主程序与图标（升级时不会覆盖已有 config.toml）
   File "/oname=${APP_EXE}" "${BINARY_PATH}"
+  File "/oname=airhand.ico" "${ICON_PATH}"
 
   ; 可选：打包虚拟显示器驱动目录（若存在）
   !ifdef VDD_DIR
@@ -97,10 +98,10 @@ Section "MainSection" SEC_MAIN
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   ; 创建桌面快捷方式与开始菜单快捷方式（目标 exe 已内嵌 requireAdministrator）
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\airhand.ico" 0
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\airhand.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\airhand.ico" 0
 
   ; 注册高权限开机登录自启任务（开机后静默以管理员身份驻留托盘，无需每次点 UAC）
   DetailPrint "$(CreatingTask)"
@@ -119,7 +120,7 @@ Section "MainSection" SEC_MAIN
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
-  WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE}"
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\airhand.ico"
   WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
@@ -152,6 +153,7 @@ Section "Uninstall"
 
   ; 删除程序与驱动文件
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\airhand.ico"
   Delete "$INSTDIR\airhand.log"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\vdd"

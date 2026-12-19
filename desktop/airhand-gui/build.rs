@@ -16,6 +16,7 @@ fn main() {
         if target_env == "msvc" {
             let manifest = manifest_dir.join("airhand-gui.manifest");
             println!("cargo:rustc-link-arg-bin=airhand-gui=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bin=airhand-gui=/MANIFESTUAC:NO");
             println!(
                 "cargo:rustc-link-arg-bin=airhand-gui=/MANIFESTINPUT:{}",
                 manifest.display()
