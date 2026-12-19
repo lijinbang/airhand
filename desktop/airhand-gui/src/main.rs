@@ -16,8 +16,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use airhand_controller::input;
 use airhand_controller::{
-    Annotation, AvSyncClock, ConnectFailure, ControllerEvent, DisplayInfo, NativeController,
+    Annotation, AvSyncClock, Codec, ConnectFailure, ControllerEvent, DisplayInfo, NativeController,
     PrivacyState, ServerState, SessionEvent, SessionInfo, SystemAction, parse_fingerprint,
+    supported_decode_codecs,
 };
 use airhand_host::config::{self, ServerChoice};
 use airhand_host::devices::{self, Device};
@@ -121,6 +122,8 @@ pub struct SessionTabState {
     pub avsync: Arc<AvSyncClock>,
     pub displays: Vec<DisplayInfo>,
     pub current_display: u8,
+    pub host_codecs: Vec<Codec>,
+    pub selected_codec: Codec,
     pub host_muted: bool,
     pub privacy_on: bool,
     pub direct: bool,
@@ -191,6 +194,7 @@ struct AirhandApp {
     event_rx: RxSlot<ControllerEvent>,
     sessions: Vec<SessionTabState>,
     devices: Vec<Device>,
+    local_codecs: Vec<Codec>,
 
     // 连接与服务器配置表单
     server_input: String,
@@ -235,6 +239,7 @@ pub enum Message {
     SaveServerConfig,
     ResetServerConfig,
     SetQualityPreset(QualityPreset),
+    SelectCodec(u32, Codec),
     ConnectSavedDevice(usize),
     RemoveSavedDevice(usize),
     SelectDisplay(u32, u8),
@@ -284,6 +289,7 @@ impl AirhandApp {
         let app_theme = settings.theme;
         let lang = settings.language.unwrap_or_else(i18n::current);
         let devices = devices::load();
+        let local_codecs = supported_decode_codecs();
 
         // 1. 启动本机被控端
         let (host_sink, host_rx) = ChannelEventSink::new();
@@ -353,6 +359,7 @@ impl AirhandApp {
                 event_rx: RxSlot::new(3, ctrl_rx),
                 sessions: Vec::new(),
                 devices,
+                local_codecs,
                 server_input: server.clone(),
                 server_edit: server,
                 server_fp_edit: server_fp,
@@ -617,8 +624,26 @@ impl AirhandApp {
             Message::SetQualityPreset(preset) => {
                 self.quality_preset = preset;
                 if let PageTab::Session(sid) = self.active_tab {
+                    let codec = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.sid == sid)
+                        .map(|s| s.selected_codec)
+                        .unwrap_or(Codec::H264);
                     self.controller
-                        .set_quality(sid, ui::preset_to_quality(preset));
+                        .set_quality(sid, ui::preset_to_quality_with_codec(preset, codec));
+                }
+                Task::none()
+            }
+            Message::SelectCodec(sid, codec) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.sid == sid) {
+                    if s.selected_codec != codec {
+                        s.selected_codec = codec;
+                        let q = ui::preset_to_quality_with_codec(self.quality_preset, codec);
+                        tracing::info!(sid, ?codec, "switching remote video codec");
+                        self.controller.set_quality(sid, q);
+                        self.controller.request_keyframe(sid, 0);
+                    }
                 }
                 Task::none()
             }
@@ -1012,6 +1037,8 @@ impl AirhandApp {
                             avsync,
                             displays: Vec::new(),
                             current_display: 0,
+                            host_codecs: vec![Codec::H264],
+                            selected_codec: Codec::H264,
                             host_muted: false,
                             privacy_on: false,
                             direct: false,
@@ -1078,13 +1105,40 @@ impl AirhandApp {
                         if let Some(s) = self.sessions.iter_mut().find(|s| s.sid == sid) {
                             match event {
                                 SessionEvent::Hello {
-                                    displays, current, ..
+                                    displays,
+                                    current,
+                                    codecs,
+                                    ..
                                 } => {
-                                    tracing::info!(sid, count = displays.len(), current, "host hello displays");
+                                    tracing::info!(
+                                        sid,
+                                        count = displays.len(),
+                                        current,
+                                        host_codecs = ?codecs,
+                                        local_codecs = ?self.local_codecs,
+                                        "host hello displays"
+                                    );
                                     let _ = ui::format_display_list(&displays);
                                     s.displays = displays;
                                     s.current_display = current;
+                                    s.host_codecs = if codecs.is_empty() {
+                                        vec![Codec::H264]
+                                    } else {
+                                        codecs
+                                    };
                                     s.video_program.stream = 0;
+
+                                    // 双方均支持更高效编码时自动升级（AV1 > H.265 > H.264）
+                                    let best = ui::best_common_codec(&self.local_codecs, &s.host_codecs);
+                                    if best != s.selected_codec {
+                                        s.selected_codec = best;
+                                        let q = ui::preset_to_quality_with_codec(
+                                            self.quality_preset,
+                                            best,
+                                        );
+                                        tracing::info!(sid, ?best, "auto-selected best common codec");
+                                        self.controller.set_quality(sid, q);
+                                    }
                                 }
                                 SessionEvent::Displays {
                                     displays, current, ..
@@ -1248,6 +1302,7 @@ impl AirhandApp {
             session_status: &self.session_status,
             sessions: &self.sessions,
             devices: &self.devices,
+            local_codecs: &self.local_codecs,
             copy_hint: self.copy_hint.as_deref(),
             modal_pin_input: &self.modal_pin_input,
         };
@@ -1462,6 +1517,27 @@ mod tests {
         assert_eq!((s.fps, s.max_short), (30, 720));
         assert_eq!((b.fps, b.max_short), (60, 1080));
         assert_eq!((c.fps, c.max_short), (60, 2160));
+    }
+
+    #[test]
+    fn codec_negotiation_prefers_av1_then_h265_then_h264() {
+        assert_eq!(
+            ui::best_common_codec(
+                &[Codec::H264, Codec::H265, Codec::AV1],
+                &[Codec::H264, Codec::H265, Codec::AV1],
+            ),
+            Codec::AV1
+        );
+        assert_eq!(
+            ui::best_common_codec(&[Codec::H264, Codec::H265], &[Codec::H264, Codec::H265, Codec::AV1]),
+            Codec::H265
+        );
+        assert_eq!(
+            ui::best_common_codec(&[Codec::H264], &[Codec::H264, Codec::H265, Codec::AV1]),
+            Codec::H264
+        );
+        let q = ui::preset_to_quality_with_codec(QualityPreset::Balanced, Codec::H265);
+        assert_eq!(q.codec, Codec::H265);
     }
 
     #[test]

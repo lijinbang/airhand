@@ -373,6 +373,24 @@ pub fn create_decoder(
     }
 }
 
+/// 探测本机实际可用的视频解码格式（结果全局缓存，H.264 始终因 OpenH264 兜底而可用）。
+pub fn supported_decode_codecs() -> Vec<Codec> {
+    static CACHE: std::sync::OnceLock<Vec<Codec>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut list = vec![Codec::H264];
+            if create_decoder(VideoCodec::Hevc, true).is_ok() {
+                list.push(Codec::H265);
+            }
+            if create_decoder(VideoCodec::Av1, true).is_ok() {
+                list.push(Codec::AV1);
+            }
+            info!(codecs = ?list, "detected local video decode codecs");
+            list
+        })
+        .clone()
+}
+
 /// 将紧排或带 stride 的 I420 (Y, U, V) 转换为紧排 NV12 (Y, 交错 UV)。
 pub(crate) fn i420_to_nv12(
     width: u32,

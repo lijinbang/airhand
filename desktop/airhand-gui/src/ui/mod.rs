@@ -3,7 +3,7 @@
 pub mod icons;
 pub mod style;
 
-use airhand_controller::{DisplayInfo, QualitySettings, SystemAction};
+use airhand_controller::{Codec, DisplayInfo, QualitySettings, SystemAction};
 use airhand_host::devices::Device;
 use airhand_host::i18n::Lang;
 use airhand_host::status::AppStatus;
@@ -44,6 +44,7 @@ pub struct ViewCtx<'a> {
     pub session_status: &'a str,
     pub sessions: &'a [SessionTabState],
     pub devices: &'a [Device],
+    pub local_codecs: &'a [Codec],
     pub copy_hint: Option<&'a str>,
     pub modal_pin_input: &'a str,
 }
@@ -449,7 +450,31 @@ pub fn session_view<'a>(
                     ctx.quality_preset == QualityPreset::Crisp,
                 ))
                 .on_press(Message::SetQualityPreset(QualityPreset::Crisp)),
-        )
+        );
+
+    // 编码格式切换（仅展示双方都支持的编码：H.264 / H.265 / AV1）
+    let common_codecs: Vec<Codec> = [Codec::H264, Codec::H265, Codec::AV1]
+        .into_iter()
+        .filter(|c| *c == Codec::H264 || (ctx.local_codecs.contains(c) && sess.host_codecs.contains(c)))
+        .collect();
+    if common_codecs.len() > 1 {
+        for codec in common_codecs {
+            let label = match codec {
+                Codec::H264 => "264",
+                Codec::H265 => "265",
+                Codec::AV1 => "AV1",
+                _ => "?",
+            };
+            pill_row = pill_row.push(
+                button(text(label).size(11))
+                    .padding([4, 7])
+                    .style(style::ghost_button(ctx.dark, sess.selected_codec == codec))
+                    .on_press(Message::SelectCodec(sess.sid, codec)),
+            );
+        }
+    }
+
+    pill_row = pill_row
         .push(
             button(icons::volume(
                 14.0,
@@ -940,7 +965,12 @@ pub fn modal_overlay<'a>(ctx: &ViewCtx<'a>, modal: &'a ActiveModal) -> Element<'
 }
 
 pub fn preset_to_quality(preset: QualityPreset) -> QualitySettings {
+    preset_to_quality_with_codec(preset, Codec::H264)
+}
+
+pub fn preset_to_quality_with_codec(preset: QualityPreset, codec: Codec) -> QualitySettings {
     let mut q = QualitySettings::default();
+    q.codec = codec;
     match preset {
         QualityPreset::Smooth => {
             q.fps = 30;
@@ -959,6 +989,16 @@ pub fn preset_to_quality(preset: QualityPreset) -> QualitySettings {
         }
     }
     q
+}
+
+/// 按 AV1 > H.265 > H.264 优先级挑选双方共同支持的最佳编码格式。
+pub fn best_common_codec(local: &[Codec], host: &[Codec]) -> Codec {
+    for c in [Codec::AV1, Codec::H265, Codec::H264] {
+        if local.contains(&c) && host.contains(&c) {
+            return c;
+        }
+    }
+    Codec::H264
 }
 
 pub fn format_display_list(displays: &[DisplayInfo]) -> usize {

@@ -15,7 +15,8 @@ pub use airhand_link::controller::{SessionEvent, SessionInfo};
 pub use airhand_link::net::parse_fingerprint;
 pub use airhand_link::secure::Identity;
 pub use airhand_proto::session::{
-    Annotation, DisplayInfo, InputEvent, MouseButton, PrivacyState, QualitySettings, SystemAction,
+    Annotation, Codec, DisplayInfo, InputEvent, MouseButton, PrivacyState, QualitySettings,
+    SystemAction,
 };
 
 pub use audio::{AudioDecoderPipeline, AudioPlayer, AvSyncClock};
@@ -23,7 +24,7 @@ pub use input::VideoFit;
 pub use session::{ConnectFailure, ControllerEvent, MediaSessionUi, NativeController};
 pub use video::{
     ColorSpace, CpuPlanes, DecodeError, DecodedFrame, DecoderPipeline, FrameData, FrameSlot,
-    PixelFormat, VideoCodec, VideoDecoder,
+    PixelFormat, VideoCodec, VideoDecoder, supported_decode_codecs,
 };
 
 #[cfg(test)]
