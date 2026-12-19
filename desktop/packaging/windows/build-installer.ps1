@@ -47,7 +47,20 @@ if ($cmd) {
     }
 }
 if (-not $makensis) {
-    throw "未找到 makensis.exe，请先安装 NSIS 或运行下载脚本。"
+    $nsisDir = Join-Path $env:LOCALAPPDATA "tauri\NSIS"
+    Write-Host "makensis.exe not found; downloading portable NSIS to $nsisDir ..."
+    New-Item -ItemType Directory -Force -Path $nsisDir | Out-Null
+    $zip = Join-Path $env:TEMP "nsis-3.zip"
+    Invoke-WebRequest -Uri "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3/nsis-3.zip" -OutFile $zip -UseBasicParsing
+    Expand-Archive -Path $zip -DestinationPath $nsisDir -Force
+    Remove-Item $zip -Force -ErrorAction SilentlyContinue
+    $hit = Get-ChildItem -Path $nsisDir -Filter "makensis.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) {
+        $makensis = $hit.FullName
+    }
+}
+if (-not $makensis) {
+    throw "未找到 makensis.exe，且自动下载便携版 NSIS 失败。"
 }
 
 $outAbs = Join-Path $repoRoot $OutDir
